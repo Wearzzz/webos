@@ -34,6 +34,7 @@ static int write_all(const char *p, const void *data, size_t len) {
   if (w != len) { remove(tmp); return 0; }
   return rename(tmp, p) == 0;
 }
+int store_in_ram(void) { return !strncmp(dir, "/tmp/", 5); }
 void store_init(const char *dataDir) {
   snprintf(dir, sizeof dir, "%s", dataDir); snprintf(path, sizeof path, "%s/state.json", dir); snprintf(R.path, sizeof R.path, "%s", path);
   char *t = read_all(path, NULL); root = t ? cJSON_Parse(t) : NULL; free(t);
