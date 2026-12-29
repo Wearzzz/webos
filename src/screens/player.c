@@ -1029,6 +1029,8 @@ static int dv7_audio(int *copy) {
   if (pick < 0) pick = 0;
   if (mkv_aud_bad(&ma[pick]) || !aud_copyable(ma[pick].codec))
     for (int i = 0; i < m; i++) if (!mkv_aud_bad(&ma[i]) && aud_copyable(ma[i].codec) && !strcasecmp(ma[i].lang, ma[pick].lang)) { pick = i; break; }
+  if (!strncmp(ma[pick].codec, "A_AC3", 5) && !ma[pick].def) /* (taken in place of another: Dolby Digital Plus before Dolby Digital, it may hold Atmos) */
+    for (int i = 0; i < m; i++) if (!strncmp(ma[i].codec, "A_EAC3", 6) && ma[i].channels >= ma[pick].channels && !strcasecmp(ma[i].lang, ma[pick].lang)) { pick = i; break; }
   if (!mkv_aud_bad(&ma[pick]) && aud_copyable(ma[pick].codec)) { *copy = 1; return pick; }
   if (aud_kind(ma[pick].codec)) { *copy = 0; return pick; } /* DTS / TrueHD this TV can't decode: as Dolby Digital */
   return -1;
