@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <dirent.h>
 #include <SDL2/SDL.h>
 
@@ -24,10 +25,12 @@ static char *read_all(const char *p, size_t *len) {
   fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
   char *b = malloc(n + 1); size_t got = fread(b, 1, n, f); fclose(f); b[got] = 0; if (len) *len = got; return b;
 }
+static int is_cache_path(const char *p);
 static int write_all(const char *p, const void *data, size_t len) {
   static unsigned seq; char tmp[1240]; snprintf(tmp, sizeof tmp, "%s.%u.tmp", p, __sync_add_and_fetch(&seq, 1)); /* the writer thread and the exit flush never share one */
   FILE *f = fopen(tmp, "wb"); if (!f) return 0;
-  size_t w = fwrite(data, 1, len, f); fclose(f);
+  size_t w = fwrite(data, 1, len, f); if (w == len && !is_cache_path(p) && (fflush(f) || fsync(fileno(f)))) w = len + 1; /* (on the disk before it takes the old one's name: a TV cut from the mains left an empty file, and with it no sign-in) */
+  if (fclose(f)) w = len + 1;
   if (w != len) { remove(tmp); return 0; }
   return rename(tmp, p) == 0;
 }
@@ -97,7 +100,6 @@ void store_root_remove(const char *k) { if (tfind(&R, k)) { cJSON_DeleteItemFrom
 typedef struct CW { char path[1200]; unsigned char *data; size_t len; struct CW *next; } CW;
 static CW *cwHead, *cwTail; static pthread_mutex_t cwMu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cwCv = PTHREAD_COND_INITIALIZER; static int cwThread; static int cwBusy; static pthread_cond_t cwDone = PTHREAD_COND_INITIALIZER;
 static void cache_prune_soon(int failed);
-static int is_cache_path(const char *p);
 static void *cw_run(void *a) { plat_thread_background(15); (void)a;
   for (;;) { pthread_mutex_lock(&cwMu); cwBusy = 0; pthread_cond_broadcast(&cwDone); while (!cwHead) pthread_cond_wait(&cwCv, &cwMu); CW *w = cwHead; cwHead = w->next; if (!cwHead) cwTail = NULL; cwBusy = 1; pthread_mutex_unlock(&cwMu);
     if (!w->data) { remove(w->path); free(w); continue; } /* (a removal, in its turn after the writes before it) */
