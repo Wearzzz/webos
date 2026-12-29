@@ -243,6 +243,9 @@ int main(int argc, char **argv) {
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
 #endif
   gl_config(getenv("SB_GLCFG") ? atoi(getenv("SB_GLCFG")) : 0); /* 0 RGBA8, 1 RGB8 (no alpha), 2 RGB565: which surface the compositor takes without a copy */
+#ifdef SB_WEBOS
+  { extern const char *plat_data_copy(void); store_copy_to(plat_data_copy()); }
+#endif
   store_init(plat_data_dir()); /* before the window: the drawing size is a setting */
   if (getenv("SB_SP_SELFTEST")) { extern int sp_selftest(void); exit(sp_selftest() ? 0 : 3); } /* development: the seek previews' file rules (core/seekprev.c) */
   { extern void profiles_account_enter(const char *); extern const char *sb_user_id(void); sb_profiles_init(); { extern void p2p_server_init(void); p2p_server_init(); } profiles_account_enter(sb_user_id());

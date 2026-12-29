@@ -17,7 +17,7 @@
 
 #include "platform/webos/datadir.h"
 
-static char assetDir[1024], dataDir[1024], devName[160];
+static char assetDir[1024], dataDir[1024], dataCopy[1024], devName[160];
 void plat_pre_init(const char *appId) {
   { char lp[256]; snprintf(lp, sizeof lp, "/tmp/%s.log", appId); FILE *f = freopen(lp, "w", stderr); /* the app's log, readable over ssh */
     if (!f) { snprintf(lp, sizeof lp, "/tmp/%s.%d.log", appId, (int)getuid()); f = freopen(lp, "w", stderr); } if (f) fchmod(fileno(f), 0600); /* /tmp is shared by every app: the log is ours alone */ /* /tmp is shared and sticky: a log left by another user (a root run) cannot be taken over */
@@ -39,19 +39,22 @@ void plat_pre_init(const char *appId) {
      - /media/developer/temp: the only place under it a jailed app may write from webOS 26 on (kept when the TV
        restarts, emptied by some installs);
      - /tmp, RAM: the settings and the sign-in last until the TV restarts */
-  char cands[6][1024]; int nc = 0;
+  char cands[6][1024]; int nc = 0, fragile, copy;
   snprintf(cands[nc++], 1024, "/media/developer/apps/usr/palm/data/%s", appId);
   snprintf(cands[nc++], 1024, "/media/developer/.%s", appId);
   snprintf(cands[nc++], 1024, "/media/internal/.%s", appId);
+  fragile = nc;
   if (base) snprintf(cands[nc++], 1024, "%sstorage", base);
   if (base) snprintf(cands[nc++], 1024, "%sdata", base);
   snprintf(cands[nc++], 1024, "/media/developer/temp/.%s", appId);
   if (base) SDL_free(base);
-  char skipped[900] = ""; size_t sk = 0; int use = datadir_pick(cands, nc);
+  char skipped[900] = ""; size_t sk = 0; int use = datadir_pick(cands, nc, fragile, geteuid() != 0, &copy);
   for (int i = 0; i < nc; i++) if (i != use && !writable_dir(cands[i]) && sk < sizeof skipped) sk += snprintf(skipped + sk, sizeof skipped - sk, " %s (%s)", cands[i], strerror(errno));
   if (use >= 0) snprintf(dataDir, sizeof dataDir, "%s", cands[use]);
   else { snprintf(dataDir, sizeof dataDir, "/tmp/%s", appId); writable_dir(dataDir); }
+  if (use >= 0 && copy >= 0) { snprintf(dataCopy, sizeof dataCopy, "%s", cands[copy]); chmod(dataCopy, 0775); }
   fprintf(stderr, "[store] data in %s (uid %d)%s%s\n", dataDir, (int)getuid(), skipped[0] ? "; not usable:" : "", skipped);
+  if (dataCopy[0]) fprintf(stderr, "[store] a copy in %s\n", dataCopy);
   if (!strncmp(dataDir, "/tmp/", 5)) fprintf(stderr, "[store] warning: /tmp is RAM, the settings and the sign-in are lost when the TV restarts\n");
   if (geteuid() == 0) umask(0); /* started as root (a development run by hand): what it writes stays writable for the app as the TV runs it */
   applog_start(dataDir); /* /tmp/<appid>.log keeps every line as before; the kept log (for Share logs) gets them scrubbed */
@@ -64,6 +67,7 @@ void plat_pre_init(const char *appId) {
 void plat_post_window(SDL_Window *w) { (void)w; }
 const char *plat_asset_dir(void) { return assetDir; }
 const char *plat_data_dir(void) { return dataDir; }
+const char *plat_data_copy(void) { return dataCopy; } /* a second folder for the settings' copy, "" none */
 void plat_window_size(int *w, int *h, Uint32 *flags) { *w = 1920; *h = 1080; *flags = SDL_WINDOW_OPENGL; /* measured on a 43LK5900 (webOS 4.4): with SDL_WINDOW_FULLSCREEN the compositor hands back a 1280x720 surface; without it, 1920x1080 */
   /* webOS 3 (its SDL 2.0.2 / 2.0.4 and older compositor): a full-screen window, as apps known to start there ask for; a
      plain one was answered with the launcher's white screen and nothing else. The drawing follows whatever surface
