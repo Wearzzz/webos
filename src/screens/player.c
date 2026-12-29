@@ -1,3 +1,4 @@
+#include "core/dvdirect.h"
 #include "core/taste.h"
 #include "screens/player.h"
 #include "core/traktwatch.h"
@@ -169,7 +170,8 @@ static struct {
     int conv, convOrd, hevc; double convAt, convT0, okAt, deferUntil; char outDesc[24]; /* outDesc: what the TV gets ("AC3 5.1"), for Stats for nerds */
     /* the same conversion for a Dolby Vision profile 7 picture: dv the picture goes out as 8.1, copyA the audio track as
        it is, dvTried started once already, dvSeen what the TV showed was checked */
-    int dv, copyA, dvTried, dvSeen; double dvAt; } dts; /* dv: the Dolby Vision profile going through (7 as 8.1; 8, 5 as they are), 0 none */
+    int dv, copyA, dvTried, dvSeen; double dvAt;
+    int dirTry; double dirAt; } dts; /* dv: the Dolby Vision profile going through (7 as 8.1; 8, 5 as they are), 0 none; dirTry: the profile played from its own file, to see whether the TV shows it as Dolby Vision (-1 seen), since dirAt */
   PChap chap[64]; int nchap; int chLast; double chAt; int chapGen, mp4Asked; double chapReadyAt; /* the file's chapters (nm "" when only numbered); the one the pill last named, when it changed */
   int epState; double played, playTick, pzSince; /* the series' place: 0 not decided, 1 this episode is it, 2 an earlier one (it becomes the place once watched a while), 3 a special (never); played: seconds really watched */
   int txtAgain, txtAgainAuto; unsigned picGaveUp; double txtAgainAt; /* (txtAgainAuto: parked by the automatic choice; picGaveUp: the picture tracks the TV never listed, a bit each: never chosen by itself again this film) */ /* an embedded track the TV draws, chosen again on the reloaded stream once it lists it (n + 1; 0 none); since when (a picture track never listed is let go) */
@@ -1002,6 +1004,9 @@ static int dts_convert(int tvIdx, const char *why) {
 /* #109: profile 5 learns on its own ("dv5Hls"): it has no HDR10 picture to fall back on (the file as it is shows washed
    out and green where the TV doesn't read Dolby Vision from Matroska), so what profile 7 / 8 taught never stops it */
 static const char *dv_lesson(int prof) { return prof == 5 ? "dv5Hls" : "dv81Hls"; }
+/* the film's own file shows as Dolby Vision here (core/dvdirect.h), learned per profile. 2025 sets and webOS 26 on: earlier
+   ones showed a Matroska file as HDR10 */
+static const char *dv_own(int prof) { return prof == 7 ? "dvMkv7" : prof == 5 ? "dvMkv5" : "dvMkv8"; }
 static int dv7_wanted(void) {
   if (P.isTrailer || P.isHls || strncmp(P.url, "http", 4) || !hls_conv_available()) return 0;
   if (!strcmp(store_get("dv7Convert", "true"), "false") || (best_learned("hlsHevcOk") == 0 && !best_tv_lacks_dts())) return 0; /* (#43: on a 2025 set that "no" came from our playlist left unnamed) */
@@ -1034,6 +1039,9 @@ static int conv_flags(int ord) { /* another audio track while converting */
 }
 static int dv7_convert(const char *why) {
   int prof = P.dts.conv || P.dts.dvTried ? 0 : dv7_wanted(); if (!prof) return 0;
+  if (best_tv_lacks_dts() && P.dts.dirTry >= 0) { int own = best_learned(dv_own(prof));
+    if (own == 1) { P.dts.dvTried = 1; fprintf(stderr, "[dv] profile %d: this TV shows it from the file itself, nothing converted\n", prof); return 0; }
+    if (own < 0) { if (!P.dts.dirTry) { P.dts.dirTry = prof; P.dts.dirAt = 0; fprintf(stderr, "[dv] profile %d: the file as it is first, to see whether this TV shows its Dolby Vision\n", prof); } return 0; } }
   P.dts.dvTried = 1; int copy = 1, ord = dv7_audio(&copy);
   if (ord < 0) { fprintf(stderr, "[dv] profile %d, but no audio track can go with it: played as it is\n", prof); return 0; }
   P.dts.conv = 1; P.dts.convOrd = ord; P.dts.dv = prof; P.dts.copyA = copy; P.dts.hevc = 1; P.dts.convT0 = now_(); P.dts.convAt = P.live ? video_time() : P.startAt;
@@ -1131,6 +1139,8 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
    the reason is said once and the picture plays on */
 static void dts_tick(void) {
   if (P.dts.conv) { dts_conv_tick(); return; }
+  if (!P.dts.dvTried && P.dts.dirTry > 0) { char h[32] = ""; video_hdr(h, sizeof h); int r = dv_direct_step(&P.dts.dirAt, now_(), video_state() == VID_PLAYING && video_live(), h);
+    if (r) { fprintf(stderr, "[dv] profile %d from the file itself: the TV shows %s\n", P.dts.dirTry, h[0] ? h : "(it doesn't say)"); if (r > -2) best_learn(dv_own(P.dts.dirTry), r > 0); P.dts.dirTry = -1; if (r > 0) P.dts.dvTried = 1; } }
   if (!P.dts.dvTried && mkv_listed(mkv) && dv7_convert("read in the file's head")) return;
   if (P.isTrailer || P.dts.gaveUp) return;
   /* #43: a 2025 LG set may leave a file's DTS / TrueHD tracks out of its own list (or name them otherwise) and play the
