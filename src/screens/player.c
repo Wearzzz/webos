@@ -171,6 +171,10 @@ static struct {
     /* the same conversion for a Dolby Vision profile 7 picture: dv the picture goes out as 8.1, copyA the audio track as
        it is, dvTried started once already, dvSeen what the TV showed was checked */
     int dv, copyA, dvTried, dvSeen; double dvAt;
+    /* how the converted picture goes to the TV: file, as one plain file (the sound's bitstream passes through to a
+       soundbar); noFile, that failed for this film (HLS then), fileWhy; fileTry, loaded again as a file after a failure;
+       seen, a first picture came since the last (re)load */
+    int file, noFile, seen, fileTry; char fileWhy[48];
     int dirTry; double dirAt; } dts; /* dv: the Dolby Vision profile going through (7 as 8.1; 8, 5 as they are), 0 none; dirTry: the profile played from its own file, to see whether the TV shows it as Dolby Vision (-1 seen), since dirAt */
   PChap chap[64]; int nchap; int chLast; double chAt; int chapGen, mp4Asked; double chapReadyAt; /* the file's chapters (nm "" when only numbered); the one the pill last named, when it changed */
   int epState; double played, playTick, pzSince; /* the series' place: 0 not decided, 1 this episode is it, 2 an earlier one (it becomes the place once watched a while), 3 a special (never); played: seconds really watched */
@@ -1066,6 +1070,12 @@ static int dv7_defer_wanted(void) {
   int d81 = best_learned("dv81Hls"), d5 = best_learned("dv5Hls"); if (d81 == 0 && (bd || d5 == 0)) return 0; /* (no lesson still open that this stream could use: no wait) */
   return dv && (strstr(l, ".mkv") || strstr(l, "mkv") || strstr(l, "remux") || strstr(l, "bluray") || strstr(l, "blu-ray") || has_word(l, "bdmv") || has_word(l, "fel") || has_word(l, "mel") || has_word(l, "p7") || has_word(l, "dvp7")); /* (a Matroska web copy too: profile 8 goes the same way) */
 }
+/* A converted Dolby Vision film goes to the TV as one plain file first: from HLS the TV decodes the sound itself and a
+   soundbar gets stereo PCM, so E-AC3 with Atmos was lost on every such film while the same track in a film without
+   Dolby Vision (played straight) kept it. HLS, as before, when the file doesn't play. SB_CONV_FILE=0: HLS always (development) */
+static int conv_as_file(void) { const char *e = getenv("SB_CONV_FILE"), *how = store_get("dvSound", "dvb"); hls_conv_file_dvb(strcmp(how, "atsc") != 0); return P.dts.dv && !P.dts.noFile && strcmp(how, "hls") && !(e && !strcmp(e, "0")); }
+static void try_resume(void);
+static void dts_conv_failed(const char *why);
 /* while converting: the stream once it is ready, then whether the TV plays it (HEVC in HLS: learned once) */
 static void dts_conv_tick(void) {
   if (P.dts.conv == 1) {
@@ -1087,16 +1097,20 @@ static void dts_conv_tick(void) {
     P.live = 0; P.liveT0 = 0; P.didResume = 0; P.startAt = at > 1 ? at : P.startAt; P.curAud = -1; P.infoKey[0] = 0;
     fprintf(stderr, "[dts] playing the converted stream (%s, %s; %s) from %.0f s\n", ci.indexed ? "segments" : "one stream", ci.vcodec, ci.path, at);
     crashrep_ctx("conv", "playing: %s, %s, %s, opened in %.1f s", ci.indexed ? "segments" : "one stream", ci.vcodec, ci.path, now_() - P.dts.convT0); ctx_playing_soon = 1;
-    P.dts.dvSeen = 0; P.dts.dvAt = 0;
-    if (ci.indexed) video_load(url); else video_load_timed(url, ci.dur);
+    P.dts.dvSeen = 0; P.dts.dvAt = 0; P.dts.seen = 0;
+    char fu[256]; P.dts.file = conv_as_file() && ci.dur > 0 && hls_conv_file_url(url, fu, sizeof fu);
+    fprintf(stderr, "[dts] to the TV %s\n", P.dts.file ? "as one plain file (the sound passes through)" : ci.indexed ? "as HLS" : "as one stream");
+    if (P.dts.file) { video_timed_ready(fu, ci.dur); try_resume(); video_timed_go(); } /* (its length is known already: loaded once, from the moment to come back to) */
+    else if (ci.indexed) video_load(url); else video_load_timed(url, ci.dur);
     return;
   }
-  if (P.dts.conv == 2 && P.dts.hevc && best_learned("hlsHevcOk") < 0) { /* HEVC in local HLS: plays here or not, learned once */
+  if (P.dts.conv == 2 && !P.dts.file && P.dts.hevc && best_learned("hlsHevcOk") < 0) { /* HEVC in local HLS: plays here or not, learned once */
     if (video_state() == VID_PLAYING && video_live()) { if (!P.dts.okAt) P.dts.okAt = now_(); else if (now_() - P.dts.okAt >= 3) best_learn("hlsHevcOk", 1); } else P.dts.okAt = 0; }
   if (P.dts.conv == 2 && P.dts.dv && !P.dts.dvSeen) { /* the converted picture: Dolby Vision on screen, or HDR10 all the same (then not converted again here) */
     if (video_state() == VID_PLAYING && video_live()) { if (!P.dts.dvAt) P.dts.dvAt = now_();
       else if (now_() - P.dts.dvAt >= 3) { char h[32]; if (video_hdr(h, sizeof h)) { P.dts.dvSeen = 1; int yes = strcasestr(h, "dolby") != NULL;
-          fprintf(stderr, "[dv] the TV shows the converted picture as %s\n", h); if (yes || strcasestr(h, "hdr") || P.dts.dv == 5) best_learn(dv_lesson(P.dts.dv), yes);
+          fprintf(stderr, "[dv] the TV shows the converted picture as %s\n", h); if (yes || (!P.dts.file && (strcasestr(h, "hdr") || P.dts.dv == 5))) best_learn(dv_lesson(P.dts.dv), yes); /* (as a file and not shown as Dolby Vision: says nothing of HLS) */
+          if (P.dts.dv == 5 && !yes && P.dts.file) { P.dts.fileTry = 9; dts_conv_failed("profile 5 not shown as Dolby Vision from the file"); return; } /* (its colours need it: HLS then) */
           if (P.dts.dv == 5 && !yes && P.dts.copyA) { /* profile 5 not shown as Dolby Vision: the file as it is again, as before, from here */
             fprintf(stderr, "[dv] profile 5 not shown as Dolby Vision here: the file as it is\n"); video_unload(); hls_conv_stop(); P.dts.dv = 0;
             double at = P.lastPos > 1 ? P.lastPos : P.dts.convAt; P.startAt = at > 1 ? at : P.startAt; P.live = 0; P.liveT0 = 0; P.didResume = 0; P.curAud = -1;
@@ -1108,6 +1122,14 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
   fprintf(stderr, "[dts] the converted stream didn't play (%s)\n", why);
   { int mk; double ln, wl, rd; hls_conv_pace(&mk, &ln, &wl, &rd); crashrep_ctx("conv", "failed: %s (%d piece(s) of %.0f s made in %.0f s, %.0f s waiting for the source)", why, mk, ln, wl, rd); crashrep_film_end(); }
   video_unload(); /* first: the TV let go of the stream, so what it still asks of it (gone once the run stops) is not taken for this attempt's error */
+  if (P.dts.file) { /* as one plain file it didn't play: the same conversion as HLS, from the same moment; nothing learned from it */
+    /* (a slow start, or one error, is not this TV refusing the file: HLS costs the soundbar its 5.1 for the rest of the
+       film, so the file is asked once more first) */
+    int again = P.dts.fileTry++ < 1; double given = hls_conv_file_given();
+    P.dts.file = 0; if (!again) { P.dts.noFile = 1; snprintf(P.dts.fileWhy, sizeof P.dts.fileWhy, "%s", why); toast(T("Dolby Vision is sent another way here: the sound may reach a soundbar in stereo"), 7000, NULL); }
+    double at = P.lastPos > 1 ? P.lastPos : P.dts.convAt; P.startAt = at > 1 ? at : P.startAt; P.dts.convAt = P.startAt;
+    P.live = 0; P.liveT0 = 0; P.didResume = 0; P.curAud = -1; P.dts.conv = 1; P.dts.convT0 = now_();
+    fprintf(stderr, "[dts] the plain file didn't play (%.0f s of film given): %s, from %.0f s\n", given, again ? "once more" : "HLS instead", P.startAt); return; }
   if (P.dts.dv) { /* the converted picture: not converted again on this TV; from here the file as it is, or (DTS) the sound alone converted */
     { int mk; double ln, wl, rdd; hls_conv_pace(&mk, &ln, &wl, &rdd); int ahead = mk >= 2 && wl < ln * 0.8 && rdd < wl * 0.6; /* (as for HEVC below: a source too slow teaches nothing) */
       if (ahead && best_learned(dv_lesson(P.dts.dv)) != 1) best_learn(dv_lesson(P.dts.dv), 0); /* (a "yes" this TV already showed stays: one stream that failed, for whatever reason, doesn't undo it) */
@@ -2500,6 +2522,7 @@ static void ctx_playing(void) { char info[96]; player_cast_info(info, sizeof inf
   char more[160] = ""; size_t mk = 0; int el = 0, dv = mkv ? mkv_dovi(mkv, &el) : -1; /* (what the file holds against what the TV gets: its Dolby Vision, a conversion, the relay) */
   if (dv > 0) mk += (size_t)snprintf(more + mk, sizeof more - mk, " \xc2\xb7 file DV P%d%s", dv, el ? " with EL" : "");
   if (P.dts.conv == 2) mk += (size_t)snprintf(more + mk, sizeof more - mk, " \xc2\xb7 converted here: %s%s", P.dts.dv == 7 ? "picture DV 7 as 8.1, " : P.dts.dv ? "picture as it is, " : "", P.dts.copyA ? "sound copied" : P.dts.outDesc[0] ? P.dts.outDesc : "sound as AC3");
+  if (P.dts.conv == 2 && mk < sizeof more) mk += (size_t)snprintf(more + mk, sizeof more - mk, ", %s", P.dts.file ? "to the TV as a file" : "to the TV as HLS");
   if (mk < sizeof more && P.relay[0]) mk += (size_t)snprintf(more + mk, sizeof more - mk, " \xc2\xb7 %s", P.relayOff ? "relay failed, straight" : "through the relay");
   crashrep_ctx("playing", "%s \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %s%s", kind, ext, info[0] ? info : "?", src, more); }
 /* a film's whole run for the reports ("[ctx] film ..."), at its end: how long, its bitrate against the link, stalls, the
@@ -2515,7 +2538,7 @@ static void film_ctx(void) { if (!P.open || P.isTrailer || !P.started) return; e
   /* Dolby Vision and DTS every time (the owner): what the file has, and what became of it here */
   char dvs[96], dtss[120]; { int el = 0, dv = mkv ? mkv_dovi(mkv, &el) : -1;
     if (dv < 0) snprintf(dvs, sizeof dvs, "dv file ?"); else if (!dv) snprintf(dvs, sizeof dvs, "dv none");
-    else snprintf(dvs, sizeof dvs, "dv file P%d%s, %s", dv, el ? "+EL" : "", P.dts.dv == 7 ? "converted 7 to 8.1" : P.dts.dv ? "kept as it is through HLS" : "played as the file has it"); }
+    else snprintf(dvs, sizeof dvs, "dv file P%d%s, %s", dv, el ? "+EL" : "", P.dts.dv == 7 ? "converted 7 to 8.1" : P.dts.dv ? (P.dts.file ? "kept as it is, as one file" : "kept as it is through HLS") : "played as the file has it"); }
   { MkvAudio ma[16]; int m = mkv && mkv_listed(mkv) ? mkv_audio_tracks(mkv, ma, 16) : -1, has = 0; for (int i = 0; i < m; i++) if (aud_kind(ma[i].codec)) has = 1;
     const char *fate = P.dts.conv && !P.dts.copyA ? "converted here" : P.dts.gaveUp ? "could not play (conversion failed)" : P.dts.switches ? "switched to another track" : "played by the TV";
     if (m < 0) snprintf(dtss, sizeof dtss, "dts file ?"); else if (!has) snprintf(dtss, sizeof dtss, "dts none");
@@ -2793,7 +2816,8 @@ void player_tick(float dt) {
       P.chapWant = 0; P.mp4Asked = 1; mp4_chapters(P.url, on_mp4_chapters, NULL); }
     else if (n >= 0) { P.chapWant = 0; PlayerChapter pc[64]; for (int i = 0; i < n; i++) { snprintf(pc[i].name, sizeof pc[i].name, "%s", mc[i].name); pc[i].s = mc[i].s; pc[i].e = mc[i].e < 0 ? dur() : mc[i].e; } player_chapters(P.url, pc, n); } }
   chap_generate();
-  if (P.dts.conv == 2 && !P.failed && (vs == VID_ERROR || (!video_live() && now_() - P.dts.convT0 > 25))) { dts_conv_failed(vs == VID_ERROR ? video_error() : "no picture after 25 s"); return; }
+  if (P.dts.conv == 2) { if (video_live()) { P.dts.seen = 1; if (P.dts.file && P.dts.fileTry && now_() - P.dts.convT0 > 90) P.dts.fileTry = 0; } else if (P.dts.seen) { P.dts.seen = 0; P.dts.convT0 = now_(); } } /* (a seek in one continuous stream loads it again: its 25 s start there, not at the film's start) */
+  if (P.dts.conv == 2 && !P.failed && (vs == VID_ERROR || (!video_live() && now_() - P.dts.convT0 > (!P.dts.file ? 25 : hls_conv_file_given() >= 10 ? 40 : 75)))) { dts_conv_failed(vs == VID_ERROR ? video_error() : "no picture after 25 s"); return; }
   if (P.dts.deferUntil) dts_defer_tick();
   if (vs == VID_ERROR && !P.failed && P.started && P.isP2p && !P.p2pRetried && p2p_moved_recently()) { /* the torrent's storage moved (a USB drive pulled out): the same stream once more, same moment */
     P.p2pRetried = 1; P.startAt = P.lastPos > 0 ? P.lastPos : 0; P.didResume = 0; P.live = 0; fprintf(stderr, "[player] stream error after the torrent storage moved: again at %.0f s\n", P.startAt); video_load(P.url); tv_text_again(); vs = video_state(); }
@@ -3899,7 +3923,8 @@ int player_nerd_lines(char (*out)[120], int max) {
       if (!P.dts.conv || P.dts.copyA) snprintf(out[n++], 120, "audio  %s%s%s", nm, oc, P.dts.conv ? ", as it is" : ""); /* (the picture alone converted: the track copied) */
       else snprintf(out[n++], 120, "audio  %s%s \xe2\x86\x92 %s", nm, oc, P.dts.outDesc[0] ? P.dts.outDesc : "AC3"); }
     else snprintf(out[n++], 120, "audio  %s%s", c && c->codec[0] ? c->codec : "not reported yet", ch); }
-  if (n < max && P.dts.conv == 2) snprintf(out[n++], 120, "to TV  converted here, HLS");
+  if (n < max && P.dts.conv == 2) { /* how the converted film goes to the TV: from HLS it sends a soundbar stereo */
+    if (P.dts.file) snprintf(out[n++], 120, "to TV  as a file, %s", strcmp(store_get("dvSound", "dvb"), "atsc") ? "DVB" : "ATSC"); else snprintf(out[n++], 120, "to TV  HLS (stereo)%s%s", P.dts.fileWhy[0] ? " · " : "", P.dts.fileWhy); }
   else if (n < max && !P.isHls) snprintf(out[n++], 120, "to TV  the film's own file");
   if (n < max) snprintf(out[n++], 120, "buffer  %.0f s ahead  ·  %s", buf > 0 ? buf : 0, P.isP2p ? "torrent" : P.isHls ? "HLS" : "direct");
   if (n < max && P.isP2p) { char pl[96]; if (p2p_peer_line(pl, sizeof pl)) snprintf(out[n++], 120, "p2p  %s", pl); }
